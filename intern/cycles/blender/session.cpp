@@ -66,7 +66,6 @@ BlenderSession::BlenderSession(blender::RenderEngine &b_engine,
       height(0),
       pixelsize(1.0f),
       preview_osl(preview_osl),
-      python_thread_state(nullptr),
       use_developer_ui(b_userpref.experimental.use_cycles_debug &&
                        (b_userpref.flag & blender::USER_DEVELOPER_UI) != 0)
 {
@@ -101,7 +100,6 @@ BlenderSession::BlenderSession(blender::RenderEngine &b_engine,
       height(height),
       pixelsize(blender::U.pixelsize),
       preview_osl(false),
-      python_thread_state(nullptr),
       use_developer_ui(b_userpref.experimental.use_cycles_debug &&
                        (b_userpref.flag & blender::USER_DEVELOPER_UI) != 0)
 {
@@ -401,7 +399,6 @@ void BlenderSession::render(blender::Depsgraph &b_depsgraph_)
                     b_rv3d,
                     width,
                     height,
-                    &python_thread_state,
                     session_params.denoise_device);
 
     /* At the moment we only free if we are not doing multi-view
@@ -699,7 +696,6 @@ void BlenderSession::bake(blender::Depsgraph &b_depsgraph_,
                   b_rv3d,
                   width,
                   height,
-                  &python_thread_state,
                   session_params.denoise_device);
 
   /* Save the current state of the denoiser, as it might be disabled by the pass configuration
@@ -821,7 +817,6 @@ void BlenderSession::synchronize(blender::Depsgraph &b_depsgraph_)
                   b_rv3d,
                   width,
                   height,
-                  &python_thread_state,
                   session_params.denoise_device);
 
   if (b_rv3d) {
@@ -869,12 +864,21 @@ void BlenderSession::draw(blender::bScreen &b_screen, blender::SpaceImage &space
     blender::RenderPass *b_display_pass = RE_engine_pass_by_index_get(
         &b_engine, b_rlay_name.c_str(), pass_index);
     if (!b_display_pass) {
+      /* Fall back to displaying the first pass, like image editor drawing does too. */
+      b_display_pass = RE_engine_pass_by_index_get(&b_engine, b_rlay_name.c_str(), 0);
+    }
+    if (!b_display_pass) {
       return;
     }
 
     Scene *scene = session->scene.get();
 
-    const thread_scoped_lock lock(scene->mutex);
+    /* Only try to lock, so the user interface stays responsive while
+     * the session thread holds the mutex. */
+    const thread_scoped_lock lock(scene->mutex, std::try_to_lock);
+    if (!lock) {
+      return;
+    }
 
     const Pass *pass = Pass::find(scene->passes, b_display_pass->name);
     if (!pass) {

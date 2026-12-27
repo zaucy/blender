@@ -260,7 +260,7 @@ void ED_render_engine_changed(Main *bmain, const bool update_scene_data)
   for (Scene *scene = bmain->scenes.first(); scene; scene = static_cast<Scene *>(scene->id.next)) {
     update_ctx.scene = scene;
     for (ViewLayer &view_layer : scene->view_layers) {
-      /* TDODO(sergey): Iterate over depsgraphs instead? */
+      /* TODO(sergey): Iterate over depsgraphs instead? */
       update_ctx.depsgraph = BKE_scene_ensure_depsgraph(bmain, scene, &view_layer);
       update_ctx.view_layer = &view_layer;
       ED_render_id_flush_update(&update_ctx, &scene->id);
@@ -367,7 +367,15 @@ static void update_sequencer(const DEGEditorUpdateContext *update_ctx, Main *bma
   const uint ignored = ID_RECALC_SELECT | ID_RECALC_FRAME_CHANGE | ID_RECALC_AUDIO_FPS |
                        ID_RECALC_AUDIO_VOLUME | ID_RECALC_AUDIO_MUTE | ID_RECALC_AUDIO_LISTENER |
                        ID_RECALC_AUDIO;
-  if ((id->recalc & ~ignored) == 0) {
+  /* For most datablocks, we want to apply the update "ignore-list" to the original ID, as the
+   * depsgraph's evaluated version may have extra recalc flags (e.g. shading for edit mode
+   * selection), which would trigger cache clears we don't need. */
+  const bool changed = (id->recalc & ~ignored) != 0;
+  /* Node trees are the exception, as when a datablock they use is changed (e.g. movie clip), only
+   * the evaluated copy is flagged, so if we used the original, we'd miss updating. See #165314. */
+  const ID *id_eval = DEG_get_evaluated_id(update_ctx->depsgraph, id);
+  const bool ntree_output_changed = (id_eval->recalc & ID_RECALC_NTREE_OUTPUT) != 0;
+  if (!changed && !ntree_output_changed) {
     return;
   }
   Scene *changed_scene = update_ctx->scene;
@@ -387,6 +395,7 @@ static void update_sequencer(const DEGEditorUpdateContext *update_ctx, Main *bma
     {
       seq::prefetch_stop(changed_scene);
       seq::cache_cleanup(changed_scene, seq::CacheCleanup::FinalAndIntra);
+      seq::relations_invalidate_generator_strips(changed_scene);
     }
   }
 

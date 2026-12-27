@@ -923,40 +923,64 @@ void id_remap_fn(bContext *C, TreeStoreElem *tselem)
 /** \name ID Copy Operator
  * \{ */
 
+/** Add an ID and all of its dependencies to the copy buffer, returns true on success. */
+static bool outliner_id_copy_tag_id(ID *id,
+                                    bke::blendfile::PartialWriteContext &copybuffer,
+                                    ReportList *reports)
+{
+  using namespace blender::bke::blendfile;
+
+  if (ID_IS_LINKED(id)) {
+    /* Direct link/append of linked IDs is not supported currently, so neither is their
+     * copy/pasting. */
+    BKE_reportf(reports,
+                RPT_INFO,
+                "Cannot copy the linked data-block '%s' to the internal clipboard",
+                id->name);
+    return false;
+  }
+  if (ID_IS_PACKED(id)) {
+    /* Direct link/append of packed IDs is not supported currently, so neither is their
+     * copy/pasting. */
+    /* NOTE: In practice, should always be shadowed by the more general text on linked data
+     * above currently. */
+    BKE_reportf(reports,
+                RPT_INFO,
+                "Cannot copy the linked packed data-block '%s' to the internal clipboard",
+                id->name);
+    return false;
+  }
+  const IDTypeInfo *id_type = BKE_idtype_get_info_from_id(id);
+  if (id_type->flags & (IDTYPE_FLAGS_NO_COPY | IDTYPE_FLAGS_NO_LIBLINKING)) {
+    BKE_reportf(reports,
+                RPT_INFO,
+                "Copying ID '%s' is not possible, '%s' type of data-blocks is not supported",
+                id->name,
+                id_type->name);
+    return false;
+  }
+  return copybuffer.id_add(id,
+                           PartialWriteContext::IDAddOptions{
+                               (PartialWriteContext::IDAddOperations::SET_FAKE_USER |
+                                PartialWriteContext::IDAddOperations::SET_CLIPBOARD_MARK |
+                                PartialWriteContext::IDAddOperations::ADD_DEPENDENCIES)},
+                           nullptr) != nullptr;
+}
+
 static int outliner_id_copy_tag(SpaceOutliner *space_outliner,
                                 ListBaseT<TreeElement> *tree,
                                 bke::blendfile::PartialWriteContext &copybuffer,
                                 ReportList *reports)
 {
-  using namespace blender::bke::blendfile;
-
   int num_ids = 0;
 
   for (TreeElement &te : *tree) {
     TreeStoreElem *tselem = TREESTORE(&te);
 
-    /* Add selected item and all of its dependencies to the copy buffer. */
+    /* Add selected item and all of its dependencies to the copy buffer. Sub-trees are visited
+     * even if the item itself can't be copied, e.g. local children of a linked object. */
     if (tselem->flag & TSE_SELECTED && ELEM(tselem->type, TSE_SOME_ID, TSE_LAYER_COLLECTION)) {
-      if (ID_IS_PACKED(tselem->id)) {
-        /* Direct link/append of packed IDs is not supported currently, so neither is their
-         * copy/pasting. */
-        continue;
-      }
-      const IDTypeInfo *id_type = BKE_idtype_get_info_from_id(tselem->id);
-      if (id_type->flags & (IDTYPE_FLAGS_NO_COPY | IDTYPE_FLAGS_NO_LIBLINKING)) {
-        BKE_reportf(reports,
-                    RPT_INFO,
-                    "Copying ID '%s' is not possible, '%s' type of data-blocks is not supported",
-                    tselem->id->name,
-                    id_type->name);
-      }
-      if (copybuffer.id_add(tselem->id,
-                            PartialWriteContext::IDAddOptions{
-                                (PartialWriteContext::IDAddOperations::SET_FAKE_USER |
-                                 PartialWriteContext::IDAddOperations::SET_CLIPBOARD_MARK |
-                                 PartialWriteContext::IDAddOperations::ADD_DEPENDENCIES)},
-                            nullptr))
-      {
+      if (outliner_id_copy_tag_id(tselem->id, copybuffer, reports)) {
         num_ids++;
       }
     }
@@ -979,7 +1003,7 @@ static wmOperatorStatus outliner_id_copy_exec(bContext *C, wmOperator *op)
   const int num_ids = outliner_id_copy_tag(
       space_outliner, &space_outliner->runtime->tree, copybuffer, op->reports);
   if (num_ids == 0) {
-    BKE_report(op->reports, RPT_INFO, "No selected data-blocks to copy");
+    BKE_report(op->reports, RPT_INFO, "No valid selected data-blocks to copy");
     return OPERATOR_CANCELLED;
   }
 
@@ -1618,14 +1642,38 @@ static void outliner_show_active(SpaceOutliner *space_outliner,
   }
 }
 
-void outliner_scroll_to_active(SpaceOutliner *space_outliner, ARegion *region, short idcode)
+void outliner_scroll_to_element(SpaceOutliner *space_outliner, ARegion *region, TreeElement *te)
 {
   outliner_set_coordinates(region, space_outliner);
   const View2D *v2d = &region->v2d;
+  if ((space_outliner->flag & SO_EXPAND_ON_FOCUS) == 0) {
+    TreeElement *iter = te->parent;
+    while (iter) {
+      if (!TSELEM_OPEN(iter->store_elem, space_outliner)) {
+        te = iter;
+      }
+      iter = iter->parent;
+    }
+  }
+
+  if (!(te->ys && BLI_rctf_isect_y(&v2d->cur, te->ys))) {
+    outliner_show_active(space_outliner, region, te, TREESTORE(te)->id);
+    const int size_y = BLI_rcti_size_y(&v2d->mask) + 1;
+    const int ytop = (te->ys + (size_y / 2));
+    const int delta_y = ytop - v2d->cur.ymax;
+    outliner_scroll_view(space_outliner, region, delta_y);
+  }
+}
+
+void outliner_scroll_to_active(SpaceOutliner *space_outliner, ARegion *region, short idcode)
+{
   TreeElement *active_te = nullptr;
 
   tree_iterator::all(space_outliner->runtime->tree, [&](TreeElement *te) {
     TreeStoreElem *tselem = TREESTORE(te);
+    if (te->flag & TE_CHILD_NOT_IN_COLLECTION) {
+      return;
+    }
     if (tselem->flag & TSE_ACTIVE) {
       if (tselem->type == TSE_SOME_ID) {
         if (te->idcode == idcode) {
@@ -1638,27 +1686,8 @@ void outliner_scroll_to_active(SpaceOutliner *space_outliner, ARegion *region, s
     }
   });
 
-  if (!active_te) {
-    return;
-  }
-
-  TreeElement *scroll_to_te = active_te;
-  if ((space_outliner->flag & SO_EXPAND_ON_FOCUS) == 0) {
-    TreeElement *iter = active_te->parent;
-    while (iter) {
-      if (!TSELEM_OPEN(iter->store_elem, space_outliner)) {
-        scroll_to_te = iter;
-      }
-      iter = iter->parent;
-    }
-  }
-
-  if (!(scroll_to_te->ys && BLI_rctf_isect_y(&v2d->cur, scroll_to_te->ys))) {
-    outliner_show_active(space_outliner, region, scroll_to_te, TREESTORE(scroll_to_te)->id);
-    const int size_y = BLI_rcti_size_y(&v2d->mask) + 1;
-    const int ytop = (scroll_to_te->ys + (size_y / 2));
-    const int delta_y = ytop - v2d->cur.ymax;
-    outliner_scroll_view(space_outliner, region, delta_y);
+  if (active_te) {
+    outliner_scroll_to_element(space_outliner, region, active_te);
   }
 }
 

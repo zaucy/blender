@@ -622,11 +622,12 @@ static wmOperatorStatus actkeys_box_select_invoke(bContext *C,
   /* `SPACE_ACTION` clamps view at draw-time (foot-gun, draw code should probably be
    * read-only...), so prevent panning past that. We shouldn't limit horizontal range to
    * `tot`, however, because for timelines it is the scene playback range. */
-  const ARegion *region = CTX_wm_region(C);
   const wmOperatorStatus opstatus = WM_gesture_box_invoke(C, op, event);
   wmGesture *gesture = static_cast<wmGesture *>(op->customdata);
-  gesture->edge_pan_data->limit.ymin = region->v2d.tot.ymin;
-  gesture->edge_pan_data->limit.ymax = region->v2d.tot.ymax;
+  if (gesture->edge_pan_data && ac.region) {
+    gesture->edge_pan_data->limit.ymin = ac.region->v2d.tot.ymin;
+    gesture->edge_pan_data->limit.ymax = ac.region->v2d.tot.ymax;
+  }
   return opstatus;
 }
 
@@ -1113,7 +1114,8 @@ static void markers_selectkeys_between(bAnimContext *ac)
         ED_masklayer_frames_select_box(static_cast<MaskLayer *>(ale.data), min, max, SELECT_ADD);
         break;
 
-      case ANIMTYPE_FCURVE: {
+      case ANIMTYPE_FCURVE:
+      case ANIMTYPE_NLACURVE: {
         FCurve *fcurve = static_cast<FCurve *>(ale.key_data);
         ANIM_nla_mapping_apply_if_needed_fcurve(&ale, fcurve, false, true);
         ANIM_fcurve_keyframes_loop(&ked, fcurve, ok_cb, select_cb, nullptr);
@@ -1561,7 +1563,8 @@ static void actkeys_select_leftright(bAnimContext *ac,
             static_cast<MaskLayer *>(ale.data), ked.f1, ked.f2, select_mode);
         break;
 
-      case ANIMTYPE_FCURVE: {
+      case ANIMTYPE_FCURVE:
+      case ANIMTYPE_NLACURVE: {
         FCurve *fcurve = static_cast<FCurve *>(ale.key_data);
         ANIM_nla_mapping_apply_if_needed_fcurve(&ale, fcurve, false, true);
         ANIM_fcurve_keyframes_loop(&ked, fcurve, ok_cb, select_cb, nullptr);

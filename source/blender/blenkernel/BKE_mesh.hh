@@ -469,6 +469,7 @@ void mesh_remove_invalid_attribute_strings(Mesh &mesh);
  *
  * \param allow_missing_edges: When true, faces with missing edges are not treated as errors.
  * Missing edges are still computed, but no error is printed and the return value is not affected.
+ * The corner-to-edge mapping may be uninitialized and is always rebuilt without checking it.
  * Useful for importers that produce faces without edges.
  *
  * \return True if the mesh was valid (fixes were not applied).
@@ -492,6 +493,20 @@ bool mesh_validate_material_indices(Mesh &mesh);
  * \return a mask of all invalid faces.
  */
 IndexMask mesh_find_faces_duplicate_verts(const Mesh &mesh, IndexMaskMemory &memory);
+
+/**
+ * Find faces that use the same vertices as another face, in either winding direction. For every
+ * group of duplicates, the face that comes first in the mask isn't a part of the result. The faces
+ * must not contain the same vertex more than once.
+ *
+ * \param r_originals: Optional array with an element for every face, where the face that each
+ * duplicate face duplicates is stored.
+ */
+IndexMask find_duplicate_faces(OffsetIndices<int> faces,
+                               Span<int> corner_verts,
+                               const IndexMask &mask,
+                               IndexMaskMemory &memory,
+                               MutableSpan<int> r_originals = {});
 
 void mesh_apply_spatial_organization(Mesh &mesh);
 const AttributeAccessorFunctions &mesh_attribute_accessor_functions();

@@ -2332,10 +2332,9 @@ class CustomDataLayerImplicitSharing : public ImplicitSharingInfo {
   }
 };
 
-/** Create a #ImplicitSharingInfo that takes ownership of the data. */
-static const ImplicitSharingInfo *make_implicit_sharing_info_for_layer(const eCustomDataType type,
-                                                                       const void *data,
-                                                                       const int totelem)
+const ImplicitSharingInfo *CustomData_make_layer_sharing_info(const eCustomDataType type,
+                                                              const void *data,
+                                                              const int totelem)
 {
   return MEM_new<CustomDataLayerImplicitSharing>(__func__, data, totelem, type);
 }
@@ -2359,7 +2358,7 @@ static void ensure_layer_data_is_mutable(CustomDataLayer &layer, const int totel
      * we're still copying from it here. */
     layer.data = copy_layer_data(type, old_data, totelem);
     layer.sharing_info->remove_user_and_delete_if_last();
-    layer.sharing_info = make_implicit_sharing_info_for_layer(type, layer.data, totelem);
+    layer.sharing_info = CustomData_make_layer_sharing_info(type, layer.data, totelem);
   }
 }
 
@@ -2417,7 +2416,7 @@ void CustomData_realloc(CustomData *data,
     /* Take ownership of new array. */
     layer->data = new_layer_data;
     if (layer->data) {
-      layer->sharing_info = make_implicit_sharing_info_for_layer(
+      layer->sharing_info = CustomData_make_layer_sharing_info(
           eCustomDataType(layer->type), layer->data, new_size);
     }
 
@@ -2814,7 +2813,7 @@ static CustomDataLayer *customData_add_layer__internal(
 
   if (new_layer.data != nullptr && new_layer.sharing_info == nullptr) {
     /* Make layer data shareable. */
-    new_layer.sharing_info = make_implicit_sharing_info_for_layer(type, new_layer.data, totelem);
+    new_layer.sharing_info = CustomData_make_layer_sharing_info(type, new_layer.data, totelem);
   }
 
   new_layer.type = type;
@@ -2830,6 +2829,9 @@ static CustomDataLayer *customData_add_layer__internal(
   if (!name.is_empty()) {
     name.copy_utf8_truncated(new_layer.name);
     CustomData_set_layer_unique_name(data, index);
+    if (STR_ELEM(new_layer.name, "skin_modifier_root", "skin_modifier_loose")) {
+      new_layer.flag |= CD_FLAG_RUNTIME_NOINTERP;
+    }
   }
   else {
     new_layer.name[0] = '\0';
@@ -3947,6 +3949,11 @@ void CustomData_bmesh_interp_n(CustomData *data,
   BLI_assert(count > 0);
 
   CustomDataLayer *layer = &data->layers[n];
+  if (layer->flag & CD_FLAG_RUNTIME_NOINTERP) {
+    CustomData_data_set_default_value(eCustomDataType(layer->type), dst_block_ofs);
+    return;
+  }
+
   const LayerTypeInfo *typeInfo = layerType_getInfo(eCustomDataType(layer->type));
 
   typeInfo->interp(src_blocks_ofs, weights, count, dst_block_ofs);
@@ -4114,8 +4121,9 @@ bool CustomData_verify_versions(CustomData *data, const int index)
   CustomDataLayer *layer = &data->layers[index];
   bool keeplayer = true;
 
-  if (layer->type >= CD_NUMTYPES) {
-    keeplayer = false; /* unknown layer type from future version */
+  if (layer->type < 0 || layer->type >= CD_NUMTYPES) {
+    /* Unknown layer type from future version, or corrupt file. */
+    keeplayer = false;
   }
   else {
     typeInfo = layerType_getInfo(eCustomDataType(layer->type));
@@ -4725,6 +4733,7 @@ void CustomData_blend_write_prepare(CustomData &data, Vector<CustomDataLayer, 16
      * runtime only). */
     BLI_assert((CD_TYPE_AS_MASK(eCustomDataType(layer.type)) & CD_MASK_PROP_ALL) == 0);
     layers_to_write.append(layer);
+    layers_to_write.last().flag &= ~CD_FLAG_RUNTIME_NOINTERP;
   }
   data.totlayer = layers_to_write.size();
   data.maxlayer = data.totlayer;
@@ -4970,13 +4979,28 @@ void CustomData_blend_read(BlendDataReader *reader, CustomData *data, const int 
 
   BLO_read_struct(reader, CustomDataExternal, &data->external);
 
+  /* Layers of the same type must be adjacent for the type map. Valid files may not have them
+   * sorted, as versioning changed point cloud layer types in place. */
+  MutableSpan<CustomDataLayer> layers_to_sort(data->layers, data->totlayer);
+  const auto type_less = [](const CustomDataLayer &a, const CustomDataLayer &b) {
+    return a.type < b.type;
+  };
+  if (!std::is_sorted(layers_to_sort.begin(), layers_to_sort.end(), type_less)) [[unlikely]] {
+    std::stable_sort(layers_to_sort.begin(), layers_to_sort.end(), type_less);
+  }
+
   int i = 0;
   while (i < data->totlayer) {
     CustomDataLayer *layer = &data->layers[i];
 
+    if (layer->type < 0) [[unlikely]] {
+      BLO_read_data_invalidate(reader, "Corrupt .blend file, invalid custom data layer type");
+    }
+
     if (layer->flag & CD_FLAG_EXTERNAL) {
       layer->flag &= ~CD_FLAG_IN_MEMORY;
     }
+    layer->flag &= ~CD_FLAG_RUNTIME_NOINTERP;
     layer->sharing_info = nullptr;
 
     if (CustomData_verify_versions(data, i)) {
@@ -4986,7 +5010,7 @@ void CustomData_blend_read(BlendDataReader *reader, CustomData *data, const int 
             if (layer->data == nullptr) {
               return nullptr;
             }
-            return make_implicit_sharing_info_for_layer(
+            return CustomData_make_layer_sharing_info(
                 eCustomDataType(layer->type), layer->data, count);
           });
       i++;
@@ -4999,6 +5023,26 @@ void CustomData_blend_read(BlendDataReader *reader, CustomData *data, const int 
   data->maxlayer = data->totlayer;
 
   CustomData_update_typemap(data);
+
+  /* Active layers are offsets from the first layer of their type, check they are in range to
+   * avoid out of bounds access with corrupt files. */
+  for (int first_index = 0; first_index < data->totlayer;) {
+    const int type = data->layers[first_index].type;
+    int layers_num = 1;
+    while (first_index + layers_num < data->totlayer &&
+           data->layers[first_index + layers_num].type == type)
+    {
+      layers_num++;
+    }
+    for (CustomDataLayer &layer : MutableSpan(data->layers + first_index, layers_num)) {
+      for (int *active : {&layer.active, &layer.active_rnd}) {
+        if (*active < 0 || *active >= layers_num) [[unlikely]] {
+          *active = 0;
+        }
+      }
+    }
+    first_index += layers_num;
+  }
 }
 
 /** \} */

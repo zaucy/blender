@@ -36,8 +36,8 @@
 #include "DNA_freestyle_types.h"
 #include "DNA_genfile.h"
 #include "DNA_gpencil_legacy_types.h"
-#include "DNA_gpencil_modifier_types.h"
 #include "DNA_gpu_types.h"
+#include "DNA_grease_pencil_modifier_types.h"
 #include "DNA_key_types.h"
 #include "DNA_layer_types.h"
 #include "DNA_light_types.h"
@@ -63,6 +63,7 @@
 #undef DNA_GENFILE_VERSIONING_MACROS
 
 #include "BKE_anim_data.hh"
+#include "BKE_annotations_geom.h"
 #include "BKE_blender.hh"
 #include "BKE_collection.hh"
 #include "BKE_colortools.hh"
@@ -72,7 +73,6 @@
 #include "BKE_fcurve.hh"
 #include "BKE_fcurve_driver.h"
 #include "BKE_freestyle.h"
-#include "BKE_gpencil_geom_legacy.h"
 #include "BKE_idprop.hh"
 #include "BKE_key.hh"
 #include "BKE_layer.hh"
@@ -3655,14 +3655,17 @@ void blo_do_versions_280(FileData *fd, Library * /*lib*/, Main *bmain)
         }
         mat.metallic = mat.ray_mirror;
       }
+    }
 
-      for (bScreen &screen : bmain->screens) {
-        for (ScrArea &area : screen.areabase) {
-          for (SpaceLink &sl : area.spacedata) {
-            if (sl.spacetype == SPACE_VIEW3D) {
-              View3D *v3d = reinterpret_cast<View3D *>(&sl);
-              v3d->shading.flag |= V3D_SHADING_SPECULAR_HIGHLIGHT;
-            }
+    /* Specular highlight was introduced in 2.4x, but its default changed in 2.80. During 2.80
+     * many viewport migrations were merged into a single subversion. Result: we always enable
+     * specular highlights. */
+    for (bScreen &screen : bmain->screens) {
+      for (ScrArea &area : screen.areabase) {
+        for (SpaceLink &sl : area.spacedata) {
+          if (sl.spacetype == SPACE_VIEW3D) {
+            View3D *v3d = reinterpret_cast<View3D *>(&sl);
+            v3d->shading.flag |= V3D_SHADING_SPECULAR_HIGHLIGHT;
           }
         }
       }
@@ -6063,7 +6066,7 @@ void blo_do_versions_280(FileData *fd, Library * /*lib*/, Main *bmain)
               gps.fill_opacity_fac = 1.0f;
 
               /* Calc geometry data because in old versions this data was not saved. */
-              BKE_gpencil_stroke_geometry_update(&gpd, &gps);
+              BKE_annotation_stroke_geometry_update(&gpd, &gps);
 
               srgb_to_linearrgb_v4(gps.vert_color_fill, gps.vert_color_fill);
               int i;
