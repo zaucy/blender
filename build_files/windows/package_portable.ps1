@@ -249,7 +249,7 @@ if (-not $SkipVerify) {
         }
     }
     Write-Host "Running portable self-test on staged blender.exe..."
-    $PyExpr = "import bpy; assert bpy.app.version == ($Major, $Minor, $Patch), bpy.app.version; s = bpy.context.scene; s.render.preview_pixel_size = 'RENDER'; assert s.render.preview_pixel_size == 'RENDER'; assert hasattr(bpy.types, 'VIEW3D_PT_shading_performance'); print('PORTABLE_VERIFY_OK')"
+    $PyExpr = "import bpy, _cycles; assert bpy.app.version == ($Major, $Minor, $Patch), bpy.app.version; assert _cycles.with_dlss, 'DLSS not enabled'; s = bpy.context.scene; s.render.preview_pixel_size = 'RENDER'; assert s.render.preview_pixel_size == 'RENDER'; assert hasattr(bpy.types, 'VIEW3D_PT_shading_performance'); print('PORTABLE_VERIFY_OK')"
     $VerifyOutput = & $StagedExe -b --factory-startup --python-expr $PyExpr 2>&1
     if ($LASTEXITCODE -ne 0) {
         $VerifyOutput | ForEach-Object { Write-Host $_ }
@@ -336,7 +336,7 @@ Portable Windows x64 build of Blender **$Version** from ``$Repo`` (branch ``$Git
 Includes:
 - ``preview_pixel_size = 'RENDER'`` (1:1 camera-matched viewport preview in Cycles & EEVEE)
 - ``VIEW3D_PT_shading_performance`` popover & expanded EEVEE Viewport panel
-- Precompiled Cycles GPU kernels (CUDA, OptiX 9.0, and HIP)
+- Precompiled Cycles GPU kernels (CUDA, OptiX 9.0, DLSS Ray Reconstruction, and HIP / HIP-RT)
 
 SHA256 (``$Filename``):
 ``````
