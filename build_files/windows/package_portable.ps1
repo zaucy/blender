@@ -19,6 +19,8 @@ param(
     [string]$Repo = "zaucy/blender",
     [string]$Tag = "",
     [string]$WriteManifest = "",
+    [string]$CyclesLibDir = "",
+    [switch]$SkipOfficialKernels,
     [switch]$IncludePdb,
     [switch]$BuildFirst,
     [int]$Jobs = 2,
@@ -158,6 +160,66 @@ if (-not $IncludePdb) {
     Get-ChildItem -LiteralPath $StageDir -File | Where-Object { $_.Extension -in @(".lib", ".exp") } | Remove-Item -Force
 }
 
+# Ensure precompiled Cycles GPU kernels (CUDA, OptiX, HIP) are bundled
+$StagedCyclesLib = Join-Path $StageDir "$Major.$Minor\scripts\addons_core\cycles\lib"
+$HasLocalCubins = (Test-Path -LiteralPath $StagedCyclesLib) -and (@(Get-ChildItem -LiteralPath $StagedCyclesLib -Filter "kernel_sm_*.cubin.zst" -File -ErrorAction SilentlyContinue).Count -gt 0)
+if (-not $HasLocalCubins -and -not $SkipOfficialKernels) {
+    $SourceKernelsDir = ""
+    if ($CyclesLibDir) {
+        if (-not (Test-Path -LiteralPath $CyclesLibDir)) {
+            throw "CyclesLibDir not found: $CyclesLibDir"
+        }
+        $SourceKernelsDir = (Resolve-Path -LiteralPath $CyclesLibDir).Path
+    }
+    else {
+        $KernelCacheRoot = Join-Path $RepoRoot "out\official_kernels\$Version"
+        $CachedLibDir = Join-Path $KernelCacheRoot "lib"
+        $HasCachedCubins = (Test-Path -LiteralPath $CachedLibDir) -and (@(Get-ChildItem -LiteralPath $CachedLibDir -Filter "kernel_sm_*.cubin.zst" -File -ErrorAction SilentlyContinue).Count -gt 0)
+        if (-not $HasCachedCubins) {
+            $OfficialZipName = "blender-$Version-windows-x64.zip"
+            $OfficialUrl = "https://download.blender.org/release/Blender$Major.$Minor/$OfficialZipName"
+            $OfficialZip = Join-Path $KernelCacheRoot "official.zip"
+            New-Item -ItemType Directory -Path $KernelCacheRoot -Force | Out-Null
+            if (Test-Path -LiteralPath $CachedLibDir) {
+                Remove-Item -LiteralPath $CachedLibDir -Recurse -Force
+            }
+            New-Item -ItemType Directory -Path $CachedLibDir -Force | Out-Null
+
+            Write-Host "Downloading official Blender $Version archive for Cycles GPU kernels..."
+            $CurlExe = Find-Tool -Name "curl.exe" -Fallbacks @("$env:SystemRoot\System32\curl.exe")
+            & $CurlExe -fL --retry 3 --retry-delay 2 --silent --show-error -o $OfficialZip $OfficialUrl
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed downloading official Blender archive from $OfficialUrl (exit code $LASTEXITCODE)"
+            }
+
+            try {
+                Write-Host "Extracting Cycles GPU kernels from official archive..."
+                $KernelArchivePattern = "blender-$Version-windows-x64/$Major.$Minor/scripts/addons_core/cycles/lib/*"
+                & $TarExe -xf $OfficialZip -C $CachedLibDir --strip-components=6 $KernelArchivePattern
+                if ($LASTEXITCODE -ne 0) {
+                    throw "tar.exe failed extracting Cycles kernels (exit code $LASTEXITCODE)"
+                }
+            }
+            finally {
+                if (Test-Path -LiteralPath $OfficialZip) {
+                    Remove-Item -LiteralPath $OfficialZip -Force -ErrorAction SilentlyContinue
+                }
+            }
+        }
+        $SourceKernelsDir = $CachedLibDir
+    }
+
+    $CubinCount = @(Get-ChildItem -LiteralPath $SourceKernelsDir -Filter "kernel_sm_*.cubin.zst" -File -ErrorAction SilentlyContinue).Count
+    $OptixCount = @(Get-ChildItem -LiteralPath $SourceKernelsDir -Filter "kernel_optix.ptx.zst" -File -ErrorAction SilentlyContinue).Count
+    if ($CubinCount -eq 0 -or $OptixCount -eq 0) {
+        throw "Cycles GPU kernel directory '$SourceKernelsDir' is missing required CUDA/OptiX kernels (cubin=$CubinCount, optix=$OptixCount)."
+    }
+
+    Write-Host "Bundling Cycles GPU kernels from $SourceKernelsDir..."
+    New-Item -ItemType Directory -Path $StagedCyclesLib -Force | Out-Null
+    Copy-Item -Path (Join-Path $SourceKernelsDir "*") -Destination $StagedCyclesLib -Recurse -Force
+}
+
 # Embed build metadata marker for runtime feature detection
 $Features = @("preview_pixel_size_render")
 $MarkerObj = [ordered]@{
@@ -178,6 +240,14 @@ Write-Utf8NoBom -Path (Join-Path $StageDir "blender-build.json") -Content $Marke
 
 # Self-test the staged portable binary directly
 if (-not $SkipVerify) {
+    if (-not $SkipOfficialKernels) {
+        $VerifyLibDir = Join-Path $StageDir "$Major.$Minor\scripts\addons_core\cycles\lib"
+        $VerifyCubins = @(Get-ChildItem -LiteralPath $VerifyLibDir -Filter "kernel_sm_*.cubin.zst" -File -ErrorAction SilentlyContinue).Count
+        $VerifyOptix = @(Get-ChildItem -LiteralPath $VerifyLibDir -Filter "kernel_optix.ptx.zst" -File -ErrorAction SilentlyContinue).Count
+        if ($VerifyCubins -eq 0 -or $VerifyOptix -eq 0) {
+            throw "Staged package missing required Cycles GPU kernels in $VerifyLibDir (cubin=$VerifyCubins, optix=$VerifyOptix)."
+        }
+    }
     Write-Host "Running portable self-test on staged blender.exe..."
     $PyExpr = "import bpy; assert bpy.app.version == ($Major, $Minor, $Patch), bpy.app.version; s = bpy.context.scene; s.render.preview_pixel_size = 'RENDER'; assert s.render.preview_pixel_size == 'RENDER'; assert hasattr(bpy.types, 'VIEW3D_PT_shading_performance'); print('PORTABLE_VERIFY_OK')"
     $VerifyOutput = & $StagedExe -b --factory-startup --python-expr $PyExpr 2>&1
@@ -260,6 +330,20 @@ if ($Publish) {
         }
     }
 
+    $Notes = @"
+Portable Windows x64 build of Blender **$Version** from ``$Repo`` (branch ``$GitBranch``, commit ``$($GitHash.Substring(0, 12))``).
+
+Includes:
+- ``preview_pixel_size = 'RENDER'`` (1:1 camera-matched viewport preview in Cycles & EEVEE)
+- ``VIEW3D_PT_shading_performance`` popover & expanded EEVEE Viewport panel
+- Precompiled Cycles GPU kernels (CUDA, OptiX 9.0, and HIP)
+
+SHA256 (``$Filename``):
+``````
+$Sha256
+``````
+"@
+
     & $GhExe release view $Tag --repo $Repo | Out-Null
     if ($LASTEXITCODE -eq 0) {
         Write-Host "Release '$Tag' already exists on $Repo; uploading assets with --clobber..."
@@ -267,20 +351,12 @@ if ($Publish) {
         if ($LASTEXITCODE -ne 0) {
             throw "gh release upload failed with exit code $LASTEXITCODE"
         }
+        & $GhExe release edit $Tag --repo $Repo --notes $Notes
+        if ($LASTEXITCODE -ne 0) {
+            throw "gh release edit failed with exit code $LASTEXITCODE"
+        }
     }
     else {
-        $Notes = @"
-Portable Windows x64 build of Blender **$Version** from ``$Repo`` (branch ``$GitBranch``, commit ``$($GitHash.Substring(0, 12))``).
-
-Includes:
-- ``preview_pixel_size = 'RENDER'`` (1:1 camera-matched viewport preview in Cycles & EEVEE)
-- ``VIEW3D_PT_shading_performance`` popover & expanded EEVEE Viewport panel
-
-SHA256 (``$Filename``):
-``````
-$Sha256
-``````
-"@
         Write-Host "Creating GitHub Release '$Tag' on $Repo..."
         & $GhExe release create $Tag $ZipPath $ShaPath $ManifestPath --repo $Repo --target $GitHash --title "Blender $Version (viewport render resolution)" --notes $Notes
         if ($LASTEXITCODE -ne 0) {
