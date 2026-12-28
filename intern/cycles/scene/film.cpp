@@ -43,6 +43,10 @@ static float filter_func_blackman_harris(float v, const float width)
 static vector<float> filter_table(FilterType type, float width)
 {
   vector<float> filter_table(FILTER_TABLE_SIZE);
+  if (type == FILTER_NONE || width <= 0.0f) {
+    std::fill(filter_table.begin(), filter_table.end(), 0.5f);
+    return filter_table;
+  }
   float (*filter_func)(float, float) = nullptr;
 
   switch (type) {
@@ -96,6 +100,7 @@ NODE_DEFINE(Film)
   filter_enum.insert("box", FILTER_BOX);
   filter_enum.insert("gaussian", FILTER_GAUSSIAN);
   filter_enum.insert("blackman_harris", FILTER_BLACKMAN_HARRIS);
+  filter_enum.insert("none", FILTER_NONE);
 
   SOCKET_ENUM(filter_type, "Filter Type", filter_enum, FILTER_BOX);
   SOCKET_FLOAT(filter_width, "Filter Width", 1.0f);

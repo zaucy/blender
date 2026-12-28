@@ -243,16 +243,23 @@ class OIDNDenoiseContext {
     read_pass_pixels_into_buffer(oidn_pass);
   }
 
+  bool is_hard_edge_combined(const OIDNPass &oidn_pass) const
+  {
+    return denoise_params_.preserve_hard_edges && oidn_pass.type == PASS_COMBINED &&
+           oidn_pass.num_components >= 4 && !oidn_pass.use_compositing;
+  }
+
   /* Special reader of the input pass.
    * To save memory it will read pixels into the output, and let the denoiser to perform an
    * in-place operation. */
   OIDNPass read_input_pass(OIDNPass &oidn_input_pass, const OIDNPass &oidn_output_pass)
   {
     const bool use_compositing = oidn_input_pass.use_compositing;
+    const bool hard_edge = is_hard_edge_combined(oidn_input_pass);
 
     /* Simple case: no compositing is involved, no scaling is needed.
      * The pass pixels will be referenced as-is, without extra processing. */
-    if (!use_compositing && !is_pass_scale_needed(oidn_input_pass)) {
+    if (!use_compositing && !hard_edge && !is_pass_scale_needed(oidn_input_pass)) {
       return oidn_input_pass;
     }
 
@@ -263,6 +270,133 @@ class OIDNDenoiseContext {
     destination.pixel_stride = buffer_params_.pass_stride;
 
     read_pass_pixels(oidn_input_pass, destination);
+
+    if (hard_edge && buffer_params_.width > 0 && buffer_params_.height > 0) {
+      const int w = buffer_params_.width;
+      const int h = buffer_params_.height;
+      const int64_t full_x = buffer_params_.full_x;
+      const int64_t full_y = buffer_params_.full_y;
+      const int64_t offset = buffer_params_.offset;
+      const int64_t stride = buffer_params_.stride;
+      const int64_t pass_stride = buffer_params_.pass_stride;
+      const int64_t row_stride = stride * pass_stride;
+      const int64_t buffer_offset = (offset + full_x + full_y * stride) * pass_stride;
+      const bool has_pass_sample_count = (pass_sample_count_ != PASS_UNUSED);
+
+      const size_t num_pixels = size_t(w) * size_t(h);
+      vector<float> saved_alpha(num_pixels);
+      vector<float> rgb(num_pixels * 3);
+      vector<uint8_t> valid(num_pixels, 0);
+
+      bool any_fg = false;
+      bool any_bg = false;
+      for (int y = 0; y < h; ++y) {
+        const float *row = buffer_data + buffer_offset + y * row_stride;
+        for (int x = 0; x < w; ++x) {
+          const float *buffer_pixel = row + x * pass_stride;
+          const float *noisy_pixel = buffer_pixel + oidn_input_pass.offset;
+          const float *out_pixel = buffer_pixel + oidn_output_pass.offset;
+          const float pixel_scale = has_pass_sample_count ?
+                                        float(__float_as_uint(buffer_pixel[pass_sample_count_])) :
+                                        float(num_samples_);
+          const float a = (pixel_scale > 0.0f) ?
+                              clamp(1.0f - noisy_pixel[3] / pixel_scale, 0.0f, 1.0f) :
+                              0.0f;
+          const size_t idx = size_t(y) * size_t(w) + size_t(x);
+          saved_alpha[idx] = a;
+          if (a >= 1e-4f) {
+            any_fg = true;
+            valid[idx] = 1;
+            const float inv_a = (a < 0.999f) ? (1.0f / a) : 1.0f;
+            rgb[idx * 3 + 0] = out_pixel[0] * inv_a;
+            rgb[idx * 3 + 1] = out_pixel[1] * inv_a;
+            rgb[idx * 3 + 2] = out_pixel[2] * inv_a;
+          }
+          else {
+            any_bg = true;
+          }
+        }
+      }
+
+      if (any_fg && any_bg) {
+        vector<float> next_rgb = rgb;
+        vector<uint8_t> next_valid = valid;
+        static const int dx4[4] = {-1, 1, 0, 0};
+        static const int dy4[4] = {0, 0, -1, 1};
+        static const int dxd[4] = {-1, 1, -1, 1};
+        static const int dyd[4] = {-1, -1, 1, 1};
+
+        for (int iter = 0; iter < 8; ++iter) {
+          bool changed = false;
+          for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+              const size_t idx = size_t(y) * size_t(w) + size_t(x);
+              if (valid[idx]) {
+                continue;
+              }
+              float sum_r = 0.0f, sum_g = 0.0f, sum_b = 0.0f;
+              int count = 0;
+              for (int k = 0; k < 4; ++k) {
+                const int nx = x + dx4[k];
+                const int ny = y + dy4[k];
+                if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                  const size_t nidx = size_t(ny) * size_t(w) + size_t(nx);
+                  if (valid[nidx]) {
+                    sum_r += rgb[nidx * 3 + 0];
+                    sum_g += rgb[nidx * 3 + 1];
+                    sum_b += rgb[nidx * 3 + 2];
+                    ++count;
+                  }
+                }
+              }
+              if (count == 0) {
+                for (int k = 0; k < 4; ++k) {
+                  const int nx = x + dxd[k];
+                  const int ny = y + dyd[k];
+                  if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                    const size_t nidx = size_t(ny) * size_t(w) + size_t(nx);
+                    if (valid[nidx]) {
+                      sum_r += rgb[nidx * 3 + 0];
+                      sum_g += rgb[nidx * 3 + 1];
+                      sum_b += rgb[nidx * 3 + 2];
+                      ++count;
+                    }
+                  }
+                }
+              }
+              if (count > 0) {
+                const float inv_c = 1.0f / float(count);
+                next_rgb[idx * 3 + 0] = sum_r * inv_c;
+                next_rgb[idx * 3 + 1] = sum_g * inv_c;
+                next_rgb[idx * 3 + 2] = sum_b * inv_c;
+                next_valid[idx] = 1;
+                changed = true;
+              }
+            }
+          }
+          rgb.swap(next_rgb);
+          valid.swap(next_valid);
+          next_rgb = rgb;
+          next_valid = valid;
+          if (!changed) {
+            break;
+          }
+        }
+
+        for (int y = 0; y < h; ++y) {
+          float *row = buffer_data + buffer_offset + y * row_stride;
+          for (int x = 0; x < w; ++x) {
+            const size_t idx = size_t(y) * size_t(w) + size_t(x);
+            if (saved_alpha[idx] < 1e-4f && valid[idx]) {
+              float *out_pixel = row + x * pass_stride + oidn_output_pass.offset;
+              out_pixel[0] = rgb[idx * 3 + 0];
+              out_pixel[1] = rgb[idx * 3 + 1];
+              out_pixel[2] = rgb[idx * 3 + 2];
+            }
+          }
+        }
+      }
+    }
 
     OIDNPass oidn_input_pass_at_output = oidn_input_pass;
     oidn_input_pass_at_output.offset = oidn_output_pass.offset;
@@ -442,19 +576,19 @@ class OIDNDenoiseContext {
     float *buffer_data = render_buffers_->buffer.data();
 
     const bool has_pass_sample_count = (pass_sample_count_ != PASS_UNUSED);
-    const bool need_scale = has_pass_sample_count || oidn_input_pass.use_compositing;
+    const bool hard_edge = is_hard_edge_combined(oidn_input_pass);
+    const bool need_scale = has_pass_sample_count || oidn_input_pass.use_compositing || hard_edge;
 
     for (int y = 0; y < height; ++y) {
       float *buffer_row = buffer_data + buffer_offset + y * row_stride;
       for (int x = 0; x < width; ++x) {
         float *buffer_pixel = buffer_row + x * pass_stride;
         float *denoised_pixel = buffer_pixel + oidn_output_pass.offset;
+        const float pixel_scale = has_pass_sample_count ?
+                                      float(__float_as_uint(buffer_pixel[pass_sample_count_])) :
+                                      float(num_samples_);
 
         if (need_scale) {
-          const float pixel_scale = has_pass_sample_count ?
-                                        __float_as_uint(buffer_pixel[pass_sample_count_]) :
-                                        num_samples_;
-
           denoised_pixel[0] = denoised_pixel[0] * pixel_scale;
           denoised_pixel[1] = denoised_pixel[1] * pixel_scale;
           denoised_pixel[2] = denoised_pixel[2] * pixel_scale;
@@ -469,6 +603,19 @@ class OIDNDenoiseContext {
            * simplifies logic and avoids extra memory allocation. */
           const float *noisy_pixel = buffer_pixel + oidn_input_pass.offset;
           denoised_pixel[3] = noisy_pixel[3];
+          if (hard_edge) {
+            const float a = (pixel_scale > 0.0f) ? (1.0f - noisy_pixel[3] / pixel_scale) : 0.0f;
+            if (a < 1e-4f) {
+              denoised_pixel[0] = 0.0f;
+              denoised_pixel[1] = 0.0f;
+              denoised_pixel[2] = 0.0f;
+            }
+            else {
+              denoised_pixel[0] = max(0.0f, denoised_pixel[0]);
+              denoised_pixel[1] = max(0.0f, denoised_pixel[1]);
+              denoised_pixel[2] = max(0.0f, denoised_pixel[2]);
+            }
+          }
         }
         else {
           /* Assigning to zero since this is a default alpha value for 3-component passes, and it

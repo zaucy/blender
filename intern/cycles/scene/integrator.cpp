@@ -192,6 +192,7 @@ NODE_DEFINE(Integrator)
   SOCKET_BOOLEAN(denoise_use_gpu, "Denoise on GPU", true);
   SOCKET_ENUM(denoiser_quality, "Denoiser Quality", denoiser_quality_enum, DENOISER_QUALITY_HIGH);
   SOCKET_FLOAT(denoiser_upscale_factor, "Denoiser Upscale Factor", 1.0f);
+  SOCKET_BOOLEAN(denoise_preserve_hard_edges, "Denoise Preserve Hard Edges", false);
 
   return type;
 }
@@ -212,7 +213,7 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
     }
   });
 
-  if (use_denoise && denoiser_type == DENOISER_DLSS) {
+  if (use_denoise && denoiser_type == DENOISER_DLSS && !denoise_preserve_hard_edges) {
     use_pixel_jitter = true;
   }
 
@@ -549,6 +550,7 @@ DenoiseParams Integrator::get_denoise_params() const
   denoise_params.prefilter = denoiser_prefilter;
   denoise_params.quality = denoiser_quality;
   denoise_params.upscale_factor = denoiser_upscale_factor;
+  denoise_params.preserve_hard_edges = denoise_preserve_hard_edges;
 
   if (scene_has_shadow_catcher_) {
     /* Disable upscaling with shadow catcher, since not all passes required for shadow catcher

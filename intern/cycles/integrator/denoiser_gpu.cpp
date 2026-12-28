@@ -448,6 +448,144 @@ bool DenoiserGPU::denoise_pass(DenoiseContext &context, PassType pass_type)
 
   /* Read and preprocess noisy color input pass. */
   denoise_color_read(context, pass);
+
+  const bool preserve_hard_edges = (context.denoise_params.preserve_hard_edges &&
+                                    pass.type == PASS_COMBINED && pass.num_components >= 4);
+  vector<float> saved_alpha;
+  const int in_w = context.buffer_params.width;
+  const int in_h = context.buffer_params.height;
+  const int out_w = context.denoised_buffer_params.width;
+  const int out_h = context.denoised_buffer_params.height;
+  const bool same_size = (in_w == out_w && in_h == out_h);
+
+  if (preserve_hard_edges && in_w > 0 && in_h > 0) {
+    denoiser_queue_->synchronize();
+    context.render_buffers->copy_from_device();
+
+    const int64_t full_x = context.buffer_params.full_x;
+    const int64_t full_y = context.buffer_params.full_y;
+    const int64_t offset = context.buffer_params.offset;
+    const int64_t stride = context.buffer_params.stride;
+    const int64_t pass_stride = context.buffer_params.pass_stride;
+    const int64_t row_stride = stride * pass_stride;
+    const int64_t buffer_offset = (offset + full_x + full_y * stride) * pass_stride;
+    float *buffer_data = context.render_buffers->buffer.data();
+
+    const size_t num_pixels = size_t(in_w) * size_t(in_h);
+    saved_alpha.resize(num_pixels);
+    vector<float> rgb(num_pixels * 3);
+    vector<uint8_t> valid(num_pixels, 0);
+
+    bool any_fg = false;
+    bool any_bg = false;
+    for (int y = 0; y < in_h; ++y) {
+      const float *row = buffer_data + buffer_offset + y * row_stride;
+      for (int x = 0; x < in_w; ++x) {
+        const float *p = row + x * pass_stride + pass.denoised_offset;
+        const size_t idx = size_t(y) * size_t(in_w) + size_t(x);
+        const float a = clamp(p[3], 0.0f, 1.0f);
+        saved_alpha[idx] = a;
+        if (a >= 1e-4f) {
+          any_fg = true;
+          valid[idx] = 1;
+          const float inv_a = (a < 0.999f) ? (1.0f / a) : 1.0f;
+          rgb[idx * 3 + 0] = p[0] * inv_a;
+          rgb[idx * 3 + 1] = p[1] * inv_a;
+          rgb[idx * 3 + 2] = p[2] * inv_a;
+        }
+        else {
+          any_bg = true;
+        }
+      }
+    }
+
+    if (any_fg && any_bg) {
+      vector<float> next_rgb = rgb;
+      vector<uint8_t> next_valid = valid;
+      static const int dx4[4] = {-1, 1, 0, 0};
+      static const int dy4[4] = {0, 0, -1, 1};
+      static const int dxd[4] = {-1, 1, -1, 1};
+      static const int dyd[4] = {-1, -1, 1, 1};
+
+      for (int iter = 0; iter < 8; ++iter) {
+        bool changed = false;
+        for (int y = 0; y < in_h; ++y) {
+          for (int x = 0; x < in_w; ++x) {
+            const size_t idx = size_t(y) * size_t(in_w) + size_t(x);
+            if (valid[idx]) {
+              continue;
+            }
+            float sum_r = 0.0f, sum_g = 0.0f, sum_b = 0.0f;
+            int count = 0;
+            for (int k = 0; k < 4; ++k) {
+              const int nx = x + dx4[k];
+              const int ny = y + dy4[k];
+              if (nx >= 0 && nx < in_w && ny >= 0 && ny < in_h) {
+                const size_t nidx = size_t(ny) * size_t(in_w) + size_t(nx);
+                if (valid[nidx]) {
+                  sum_r += rgb[nidx * 3 + 0];
+                  sum_g += rgb[nidx * 3 + 1];
+                  sum_b += rgb[nidx * 3 + 2];
+                  ++count;
+                }
+              }
+            }
+            if (count == 0) {
+              for (int k = 0; k < 4; ++k) {
+                const int nx = x + dxd[k];
+                const int ny = y + dyd[k];
+                if (nx >= 0 && nx < in_w && ny >= 0 && ny < in_h) {
+                  const size_t nidx = size_t(ny) * size_t(in_w) + size_t(nx);
+                  if (valid[nidx]) {
+                    sum_r += rgb[nidx * 3 + 0];
+                    sum_g += rgb[nidx * 3 + 1];
+                    sum_b += rgb[nidx * 3 + 2];
+                    ++count;
+                  }
+                }
+              }
+            }
+            if (count > 0) {
+              const float inv_c = 1.0f / float(count);
+              next_rgb[idx * 3 + 0] = sum_r * inv_c;
+              next_rgb[idx * 3 + 1] = sum_g * inv_c;
+              next_rgb[idx * 3 + 2] = sum_b * inv_c;
+              next_valid[idx] = 1;
+              changed = true;
+            }
+          }
+        }
+        rgb.swap(next_rgb);
+        valid.swap(next_valid);
+        next_rgb = rgb;
+        next_valid = valid;
+        if (!changed) {
+          break;
+        }
+      }
+
+      const bool dlss_set_opaque = (context.denoise_params.type == DENOISER_DLSS && same_size);
+      for (int y = 0; y < in_h; ++y) {
+        float *row = buffer_data + buffer_offset + y * row_stride;
+        for (int x = 0; x < in_w; ++x) {
+          const size_t idx = size_t(y) * size_t(in_w) + size_t(x);
+          if (saved_alpha[idx] < 1e-4f && valid[idx]) {
+            float *p = row + x * pass_stride + pass.denoised_offset;
+            p[0] = rgb[idx * 3 + 0];
+            p[1] = rgb[idx * 3 + 1];
+            p[2] = rgb[idx * 3 + 2];
+            if (dlss_set_opaque) {
+              p[3] = 1.0f;
+            }
+          }
+        }
+      }
+
+      denoiser_queue_->copy_to_device(context.render_buffers->buffer);
+      denoiser_queue_->synchronize();
+    }
+  }
+
   if (!denoise_filter_color_preprocess(context, pass)) {
     LOG_ERROR << "Error converting denoising passes to RGB buffer.";
     return false;
@@ -464,6 +602,80 @@ bool DenoiserGPU::denoise_pass(DenoiseContext &context, PassType pass_type)
   if (!denoise_filter_color_postprocess(context, pass)) {
     LOG_ERROR << "Error copying denoiser result to the denoised pass.";
     return false;
+  }
+
+  if (preserve_hard_edges && out_w > 0 && out_h > 0) {
+    denoiser_queue_->synchronize();
+    context.render_buffers->copy_from_device();
+
+    const BufferParams &dbp = context.denoised_buffer_params;
+    const int64_t full_x = dbp.full_x;
+    const int64_t full_y = dbp.full_y;
+    const int64_t offset = dbp.offset;
+    const int64_t stride = dbp.stride;
+    const int64_t pass_stride = dbp.pass_stride;
+    const int64_t row_stride = stride * pass_stride;
+    const int64_t buffer_offset = (offset + full_x + full_y * stride) * pass_stride;
+    float *buffer_data = context.render_buffers->buffer.data();
+
+    for (int y = 0; y < out_h; ++y) {
+      float *row = buffer_data + buffer_offset + y * row_stride;
+      for (int x = 0; x < out_w; ++x) {
+        float *buffer_pixel = row + x * pass_stride;
+        float *denoised_pixel = buffer_pixel + pass.denoised_offset;
+
+        float pixel_scale;
+        if (context.pass_sample_count == PASS_UNUSED) {
+          pixel_scale = float(context.num_samples);
+        }
+        else if (params_.upscale_factor == 1.0f) {
+          pixel_scale = float(__float_as_uint(buffer_pixel[context.pass_sample_count]));
+        }
+        else {
+          pixel_scale = 1.0f;
+        }
+
+        if (same_size) {
+          const size_t idx = size_t(y) * size_t(out_w) + size_t(x);
+          const float a = saved_alpha[idx];
+          if (a < 1e-4f) {
+            denoised_pixel[0] = 0.0f;
+            denoised_pixel[1] = 0.0f;
+            denoised_pixel[2] = 0.0f;
+            denoised_pixel[3] = pixel_scale;
+          }
+          else {
+            denoised_pixel[0] = max(0.0f, denoised_pixel[0]);
+            denoised_pixel[1] = max(0.0f, denoised_pixel[1]);
+            denoised_pixel[2] = max(0.0f, denoised_pixel[2]);
+            denoised_pixel[3] = (1.0f - a) * pixel_scale;
+          }
+        }
+        else {
+          const float a = (pixel_scale > 0.0f) ? (1.0f - denoised_pixel[3] / pixel_scale) : 0.0f;
+          if (a < 0.5f) {
+            denoised_pixel[0] = 0.0f;
+            denoised_pixel[1] = 0.0f;
+            denoised_pixel[2] = 0.0f;
+            denoised_pixel[3] = pixel_scale;
+          }
+          else {
+            if (a > 1e-4f && a < 0.999f) {
+              const float inv_a = 1.0f / a;
+              denoised_pixel[0] *= inv_a;
+              denoised_pixel[1] *= inv_a;
+              denoised_pixel[2] *= inv_a;
+            }
+            denoised_pixel[0] = max(0.0f, denoised_pixel[0]);
+            denoised_pixel[1] = max(0.0f, denoised_pixel[1]);
+            denoised_pixel[2] = max(0.0f, denoised_pixel[2]);
+            denoised_pixel[3] = 0.0f;
+          }
+        }
+      }
+    }
+
+    denoiser_queue_->copy_to_device(context.render_buffers->buffer);
   }
 
   return denoiser_queue_->synchronize();

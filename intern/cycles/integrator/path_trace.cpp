@@ -372,6 +372,9 @@ static BufferParams scale_buffer_params(const BufferParams &params, const float 
     const int target_w = max(1, int(params.target_width / eff_divider));
     const int target_h = max(1, int(params.target_height / eff_divider));
 
+    scaled_params.target_width = target_w;
+    scaled_params.target_height = target_h;
+
     if (params.window_width == target_w && params.window_height == target_h) {
       scaled_params.window_x = 0;
       scaled_params.window_y = 0;
@@ -445,7 +448,7 @@ void PathTrace::update_effective_work_buffer_params(const RenderWork &render_wor
   const int scaled_overscan = int(overscan / resolution_divider);
   const bool match_render_res = (big_tile_params_.target_width > 0 &&
                                  big_tile_params_.target_height > 0);
-  const int full_res_window_height = match_render_res ? scaled_big_tile_params.window_height :
+  const int full_res_window_height = match_render_res ? denoised_big_tile_params.window_height :
                                                         big_tile_params_.window_height;
 
   const int num_works = path_trace_works_.size();
@@ -460,7 +463,7 @@ void PathTrace::update_effective_work_buffer_params(const RenderWork &render_wor
 
     const BufferParams slice_params = slice_buffer_params(
         scaled_big_tile_params,
-        match_render_res ? 1.0f : render_work.resolution_divider,
+        match_render_res ? resolution_divider : render_work.resolution_divider,
         full_res_window_height,
         work_balance_infos_,
         i,

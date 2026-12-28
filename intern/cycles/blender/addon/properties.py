@@ -49,6 +49,9 @@ enum_filter_types = (
     ('BOX', "Box", "Box filter"),
     ('GAUSSIAN', "Gaussian", "Gaussian filter"),
     ('BLACKMAN_HARRIS', "Blackman-Harris", "Blackman-Harris filter"),
+    ('NONE',
+     "None",
+     "Disable anti-aliasing (point sample at pixel centers and preserve hard silhouette edges when denoising)"),
 )
 
 enum_curve_shape = (
@@ -930,8 +933,8 @@ class CyclesRenderSettings(bpy.types.PropertyGroup):
 
     filter_width: FloatProperty(
         name="Filter Width",
-        description="Pixel filter width",
-        min=0.01, max=10.0,
+        description="Pixel filter width (0 disables anti-aliasing and preserves hard silhouette edges when denoising)",
+        min=0.0, max=10.0,
         default=1.5,
         subtype='PIXEL'
     )

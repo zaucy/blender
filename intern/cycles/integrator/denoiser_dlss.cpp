@@ -429,8 +429,10 @@ bool DLSSDenoiser::denoise_run(const DenoiseContext &context, const DenoisePass 
 
   params->Set(NVSDK_NGX_Parameter_Reset, 0);
 
-  params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, context.pixel_jitter.x);
-  params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, context.pixel_jitter.y);
+  const float jitter_x = (context.pixel_jitter.x == FLT_MAX) ? 0.0f : context.pixel_jitter.x;
+  const float jitter_y = (context.pixel_jitter.y == FLT_MAX) ? 0.0f : context.pixel_jitter.y;
+  params->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, jitter_x);
+  params->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, jitter_y);
 
   params->Set(NVSDK_NGX_Parameter_Color, &tex_color_.texture_handle);
   params->Set(NVSDK_NGX_Parameter_Depth, &tex_depth_.texture_handle);

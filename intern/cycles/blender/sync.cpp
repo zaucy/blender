@@ -537,6 +537,7 @@ void BlenderSync::sync_integrator(blender::ViewLayer &b_view_layer,
   }
 
   integrator->set_use_denoise(denoise_params.use);
+  integrator->set_denoise_preserve_hard_edges(denoise_params.preserve_hard_edges);
 
   /* Only update denoiser parameters if the denoiser is actually used. This allows to tweak
    * denoiser parameters before enabling it without render resetting on every change. The downside
@@ -631,7 +632,9 @@ void BlenderSync::sync_film(blender::ViewLayer &b_view_layer,
   film->set_exposure(get_float(cscene, "film_exposure"));
   film->set_filter_type(
       (FilterType)get_enum(cscene, "pixel_filter_type", FILTER_NUM_TYPES, FILTER_BLACKMAN_HARRIS));
-  const float filter_width = (film->get_filter_type() == FILTER_BOX) ?
+  const float filter_width = (film->get_filter_type() == FILTER_NONE) ?
+                                 0.0f :
+                             (film->get_filter_type() == FILTER_BOX) ?
                                  1.0f :
                                  get_float(cscene, "filter_width");
   film->set_filter_width(filter_width);
@@ -1166,6 +1169,12 @@ DenoiseParams BlenderSync::get_denoise_params(blender::Scene &b_scene,
   DenoiseParams denoising;
   blender::PointerRNA scene_rna_ptr = RNA_id_pointer_create(&b_scene.id);
   blender::PointerRNA cscene = RNA_pointer_get(&scene_rna_ptr, "cycles");
+
+  const FilterType filter_type = (FilterType)get_enum(
+      cscene, "pixel_filter_type", FILTER_NUM_TYPES, FILTER_BLACKMAN_HARRIS);
+  const float filter_width = get_float(cscene, "filter_width");
+  denoising.preserve_hard_edges = (filter_type == FILTER_NONE) ||
+                                  (filter_type != FILTER_BOX && filter_width <= 0.0f);
 
   int input_passes = -1;
 

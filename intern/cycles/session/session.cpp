@@ -413,16 +413,16 @@ RenderWork Session::run_update_for_next_iteration()
     int height = max(1, int(buffer_params_.full_height / resolution));
 
     if (buffer_params_.target_width > 0 && buffer_params_.target_height > 0) {
+      const float eff_divider = max(1.0f, resolution);
+      const int target_w = max(1, int(buffer_params_.target_width / eff_divider));
+      const int target_h = max(1, int(buffer_params_.target_height / eff_divider));
       if (buffer_params_.window_width == buffer_params_.target_width &&
           buffer_params_.window_height == buffer_params_.target_height)
       {
-        width = buffer_params_.target_width;
-        height = buffer_params_.target_height;
+        width = target_w;
+        height = target_h;
       }
       else {
-        const float eff_divider = max(1.0f, resolution);
-        const int target_w = max(1, int(buffer_params_.target_width / eff_divider));
-        const int target_h = max(1, int(buffer_params_.target_height / eff_divider));
         const float scale_x = float(target_w) / float(max(1, buffer_params_.window_width));
         const float scale_y = float(target_h) / float(max(1, buffer_params_.window_height));
         width = max(1, int(buffer_params_.full_width * scale_x));

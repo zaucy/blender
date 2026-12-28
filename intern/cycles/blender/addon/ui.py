@@ -844,7 +844,7 @@ class CYCLES_RENDER_PT_film_pixel_filter(CyclesButtonsPanel, Panel):
 
         col = layout.column()
         col.prop(cscene, "pixel_filter_type", text="Type")
-        if cscene.pixel_filter_type != 'BOX':
+        if cscene.pixel_filter_type not in {'BOX', 'NONE'}:
             col.prop(cscene, "filter_width", text="Width")
 
 
